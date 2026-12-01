@@ -9,11 +9,17 @@
   T2 原任务失败，副本在阈值后加跑并出图，成品可下载；
   T3 两个槽占满且原进程仍在跑时，副本为新瓦片让位（killed），
      新瓦片拿到槽位；随后验证“进程实际退出才腾槽”；
-  T4 首份成功即交付，慢的另一方被终止（同块 only-first-success）。
+  T4 首份成功即交付，慢的另一方被终止（同块 only-first-success）；
+  T5 有原任务排队时不加跑副本；
+  T6 同块两个尝试都成功 -> 只交付首份；
+  T7 发版打包：受理时点快照、STORED ZIP、整包/单段 Range（含后缀/跨条目）、
+     未就绪 409、晚到成品另建包、同包字节不变。
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
+import io
 import json
 import os
 import signal
@@ -22,6 +28,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -42,6 +49,22 @@ def http(method: str, base: str, path: str, body: dict | None = None) -> dict:
 def http_bytes(base: str, path: str) -> bytes:
     with urllib.request.urlopen(base + path, timeout=10) as resp:
         return resp.read()
+
+
+def http_raw(base: str, path: str, headers: dict | None = None,
+             method: str = "GET"):
+    """返回 (status, headers(dict 小写键), body_bytes)。"""
+    req = urllib.request.Request(base + path, headers=headers or {},
+                                 method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return (resp.status,
+                    {k.lower(): v for k, v in resp.headers.items()},
+                    resp.read())
+    except urllib.error.HTTPError as exc:
+        return (exc.code,
+                {k.lower(): v for k, v in exc.headers.items()},
+                exc.read())
 
 
 def wait_state(base: str, job_id: str, states: set[str],
@@ -331,6 +354,140 @@ def run_tests(base: str) -> int:
           canon in out_files
           and not any(n in out_files for n in attempt_files),
           f"files={out_files}")
+
+    # ---------------- T7：发版打包（虚拟 STORED ZIP + Range） ----------------
+    print("\n== T7 发版打包：快照 / 未就绪 / 晚到成品 / Range ==")
+    # 两个立即可出图的作业 + 一个慢作业（用于未就绪与晚到另建包）
+    r = http("POST", base, "/jobs", {"tiles": [
+        {"tile_id": tiles[0], "original_duration": 0.3,
+         "hedge_threshold": 5.0},
+        {"tile_id": tiles[1], "original_duration": 0.3,
+         "hedge_threshold": 5.0},
+    ]})
+    ready_ids = r["job_ids"]
+    for jid in ready_ids:
+        wait_state(base, jid, {"succeeded", "failed"})
+
+    r = http("POST", base, "/jobs", {"tiles": [{
+        "tile_id": tiles[2], "original_duration": 6.0,
+        "duplicate_duration": 6.0, "hedge_threshold": 3.0}]})
+    slow_id = r["job_ids"][0]
+
+    # T7.1 慢作业 running 期间建包：应只收录两个就绪作业，慢作业进 not_ready
+    body = json.dumps({"job_ids": [*ready_ids, slow_id,
+                                   "deadbeef" * 4]}).encode()
+    req = urllib.request.Request(
+        base + "/packages", data=body,
+        headers={"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        pkg = json.loads(resp.read().decode())
+        pkg_status = resp.status
+    pkg_id = pkg["package_id"]
+    archive = f"/packages/{pkg_id}/archive"
+    check("T7.1 建包返回 201 且只收录受理时已有的 2 个成品",
+          pkg_status == 201 and pkg["entry_count"] == 2
+          and [e["file_name"] for e in pkg["entries"]]
+          == [f"{j}.png" for j in ready_ids],
+          f"entries={[e['file_name'] for e in pkg['entries']]}")
+    check("T7.2 未就绪作业与未知作业号分别回报",
+          [n["job_id"] for n in pkg["not_ready"]] == [slow_id]
+          and pkg["unknown_job_ids"] == ["deadbeef" * 4])
+    check("T7.3 条目元数据含 PNG 路径/大小/CRC，且路径指向现有 PNG",
+          all(Path(e["source_path"]).exists() and e["size"] > 0
+              and len(e["crc32"]) == 8 for e in pkg["entries"]))
+
+    # T7.4 一个成品都没有 -> 409，不创建包
+    req = urllib.request.Request(
+        base + "/packages",
+        data=json.dumps({"job_ids": [slow_id]}).encode(),
+        headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        urllib.request.urlopen(req, timeout=15).read()
+        t74 = False
+    except urllib.error.HTTPError as exc:
+        t74 = exc.code == 409
+    check("T7.4 受理时无成品 -> 409 未就绪且不建包", t74)
+
+    # T7.5 整包下载：标准库 zipfile 可解、STORE 不压缩、CRC 正确、PNG 一致
+    st, hdr, blob = http_raw(base, archive)
+    check("T7.5a 整包 200、Accept-Ranges、长度与声明一致",
+          st == 200 and hdr.get("accept-ranges") == "bytes"
+          and int(hdr["content-length"]) == pkg["total_size"]
+          and len(blob) == pkg["total_size"])
+    zf = zipfile.ZipFile(io.BytesIO(blob))
+    check("T7.5b ZIP 结构/CRC 正确且全部 STORE（不压缩）",
+          zf.testzip() is None
+          and all(i.compress_type == zipfile.ZIP_STORED
+                  for i in zf.infolist()))
+    same_bytes = all(
+        zf.read(f"{j}.png") == http_bytes(base, f"/jobs/{j}/thumbnail")
+        for j in ready_ids)
+    check("T7.5c 包内 PNG 与单图下载字节完全一致", same_bytes)
+    full_sha = hashlib.sha256(blob).hexdigest()
+
+    # T7.6 单段 Range：前缀 / 开放 / 后缀 / 跨条目，字节与整包切片一致
+    total = len(blob)
+    range_cases = [
+        ("bytes=0-99", blob[0:100]),
+        ("bytes=100-", blob[100:]),
+        ("bytes=-128", blob[-128:]),
+        (f"bytes={total - 1}-", blob[-1:]),
+    ]
+    # 跨条目：取第二个条目本地头前后各一段，必横跨 PNG1 尾与条目2 头
+    off2 = pkg["entries"][1]["header_offset"]
+    range_cases.append((f"bytes={off2 - 20}-{off2 + 40}",
+                        blob[off2 - 20:off2 + 41]))
+    range_ok = True
+    for spec, expect in range_cases:
+        st, hdr, part = http_raw(base, archive, headers={"Range": spec})
+        cr = hdr.get("content-range", "")
+        range_ok &= (st == 206 and part == expect
+                     and cr.startswith("bytes ")
+                     and cr.endswith(f"/{total}")
+                     and int(hdr["content-length"]) == len(expect))
+    check("T7.6 单段 Range（前缀/开放/后缀/跨条目）字节与整包切片一致",
+          range_ok)
+
+    # T7.7 异常 Range：越界 / 多段 / 非 bytes 单位 -> 416
+    bad_ok = True
+    for spec in (f"bytes={total}-", "bytes=0-10,20-30", "items=0-10"):
+        st, hdr, _ = http_raw(base, archive, headers={"Range": spec})
+        bad_ok &= st == 416 and hdr.get("content-range") == f"bytes */{total}"
+    check("T7.7 越界/多段/非 bytes 单位一律 416 且带 Content-Range", bad_ok)
+
+    # T7.8 同包地址字节不变（再次整包 + 两段 Range 拼接）
+    _, _, blob2 = http_raw(base, archive)
+    _, _, p1 = http_raw(base, archive, headers={"Range": "bytes=0-3999"})
+    _, _, p2 = http_raw(base, archive,
+                        headers={"Range": f"bytes=4000-{total - 1}"})
+    check("T7.8 同包重复下载字节不变、Range 拼接等于整包",
+          hashlib.sha256(blob2).hexdigest() == full_sha
+          and p1 + p2 == blob)
+
+    # T7.9 晚到成品：慢作业出图后另建包收录，旧包不受影响
+    slow_job = wait_state(base, slow_id, {"succeeded", "failed"})
+    check("T7.9a 慢作业稍后成功出图（晚到成品）",
+          slow_job["state"] == "succeeded")
+    req = urllib.request.Request(
+        base + "/packages",
+        data=json.dumps({"job_ids": [slow_id]}).encode(),
+        headers={"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        pkg_late = json.loads(resp.read().decode())
+    check("T7.9b 晚到成品另建新包且只含该作业",
+          pkg_late["entry_count"] == 1
+          and pkg_late["entries"][0]["file_name"] == f"{slow_id}.png"
+          and pkg_late["package_id"] != pkg_id)
+    _, _, late_blob = http_raw(
+        base, f"/packages/{pkg_late['package_id']}/archive")
+    with zipfile.ZipFile(io.BytesIO(late_blob)) as zf2:
+        late_ok = (zf2.testzip() is None
+                   and zf2.read(f"{slow_id}.png")
+                   == http_bytes(base, f"/jobs/{slow_id}/thumbnail"))
+    check("T7.9c 晚到包 ZIP/CRC 正确且 PNG 与单图一致", late_ok)
+    _, _, old_blob = http_raw(base, archive)
+    check("T7.9d 晚到建包不改变旧包字节",
+          hashlib.sha256(old_blob).hexdigest() == full_sha)
 
     # ---------------- 汇总 ----------------
     passed = sum(1 for _, ok, _ in results if ok)

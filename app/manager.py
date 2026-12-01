@@ -199,6 +199,38 @@ class JobManager:
             return (self._occupied_slots(jobs),
                     len(self._queued_originals(jobs)))
 
+    async def product_snapshot(
+            self, job_ids: list[str]) -> tuple[dict, list[dict], list[str]]:
+        """在调度锁内对一批作业做“受理时点”成品快照。
+
+        返回:
+          products: {job_id: {"tile_id", "result_path"}}，仅含受理时已存在成品者；
+          not_ready: 受理时尚无成品的作业（作业存在但未 succeeded）；
+          unknown: 不存在的作业号。
+        快照在锁内定案，随后的建包文件 IO 在锁外进行，不阻塞出图调度。
+        """
+        products: dict[str, dict] = {}
+        not_ready: list[dict] = []
+        unknown: list[str] = []
+        async with self._lock:
+            for job_id in job_ids:
+                job = self._jobs.get(job_id)
+                if job is None:
+                    unknown.append(job_id)
+                    continue
+                if job.state == JOB_SUCCEEDED and job.result_path:
+                    products[job_id] = {
+                        "tile_id": job.tile_id,
+                        "result_path": job.result_path,
+                    }
+                else:
+                    not_ready.append({
+                        "job_id": job_id,
+                        "tile_id": job.tile_id,
+                        "state": job.state,
+                    })
+        return products, not_ready, unknown
+
     # ------------------------------------------------------------------ 槽位核算
     def _occupied_slots(self, jobs: list[Job]) -> int:
         return sum(
